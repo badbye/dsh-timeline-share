@@ -2,7 +2,16 @@ import {readFileSync} from 'node:fs'
 import {randomBytes, createHash} from 'node:crypto'
 import {display} from './display.js'
 
-export const inject = ['connection','webServer','sessions','sessionProjections','sessionQuery','agents','timeline']
+export const inject = ['connection','webServer','sessions','sessionProjections','sessionQuery','agents','timeline','credentials']
+const validToken=token=>typeof token==='string' && /^[\w-]{43}$/.test(token)
+function records(grant){
+  if(grant===undefined) return []
+  const rows=grant.payload?.links
+  if(grant.kind!=='grant'||!Array.isArray(rows)||rows.some(r=>typeof r?.id!=='string'||!r.id.trim()||
+    r.id.length>256||!validToken(r.token)||!Number.isFinite(r.createdAt))||
+    new Set(rows.map(r=>r.id)).size!==rows.length||new Set(rows.map(r=>r.token)).size!==rows.length) throw Error('invalid share registry')
+  return rows
+}
 const root = '/timeline-view'
 const asset = file => readFileSync(new URL(file,import.meta.url))
 const js = asset('viewer.js'), css = asset('viewer.css')
@@ -40,10 +49,10 @@ function subscribe(share,res){
   }
   const client={
     push:()=>write(share.frame),
-    stop(){
+    stop(revoked){
       cleanup()
       if(blocked) res.destroy()
-      else res.end('{"end":true}\n')
+      else res.end(revoked?'{"end":true}\n':'')
     }
   }
   const timer=setInterval(()=>{if(blocked){cleanup();res.destroy()}else write('{}\n')},15000)
@@ -55,17 +64,41 @@ function subscribe(share,res){
 }
 
 export function apply(ctx){
+  // The credential vault can be shared by several profiles. Never bind links to a port.
+  const profile=ctx.get?.('pluginPackages')?.resolution?.profileDir || process.env.DSH_PROFILE_DIR || 'default'
+  const grantKey='local-timeline-share/links-'+createHash('sha256').update(profile).digest('hex').slice(0,24)
   let closed=false
   const sessions=new Map(), tokens=new Map(), starting=new Map()
   const route=(path,auth,handler)=>ctx.effect(()=>ctx.webServer.register({kind:'exact',path,auth,handler}),'timeline-share '+path)
-  function stop(id){
-    starting.get(id)?.abort()
-    starting.delete(id)
+  let ready
+  function restore(){
+    return ready??=ctx.credentials.readRecord(grantKey).then(grant=>{
+      if(!closed) for(const row of records(grant)) remember({...row,clients:new Set()})
+    }).catch(error=>{ready=undefined;throw error})
+  }
+  function remember(share){
+    sessions.set(share.id,share)
+    tokens.set(share.token,share)
+  }
+  function disconnect(share,revoked=false){
+    if(!share) return
+    share.loading?.controller.abort()
+    share.loading=null
+    share.frame=share.view=undefined
+    for(const client of share.clients) client.stop(revoked)
+  }
+  async function stop(id){
+    const pending=starting.get(id)
+    pending?.abort()
+    if(pending?.saving) await pending.saving.catch(()=>{})
     const share=sessions.get(id)
     if(!share) return
-    sessions.delete(id)
+    await ctx.credentials.modifyRecord(grantKey,async old=>({kind:'grant',payload:{
+      links:records(old).filter(row=>row.token!==share.token)
+    }}))
+    if(sessions.get(id)===share) sessions.delete(id)
     tokens.delete(share.token)
-    for(const client of share.clients) client.stop()
+    disconnect(share,true)
   }
   function publish(id,share,view){
     const running=ctx.agents.get(id)?.status==='running'
@@ -79,14 +112,16 @@ export function apply(ctx){
     return {ok:false,error:{code:'timeline-share/'+reason,message:'Timeline sharing: '+reason,details:{}}}
   }
   function result(share){
-    return {ok:true,value:{url:share?.url ?? null}}
+    if(!share) return {ok:true,value:{url:null}}
+    try{
+      const origin=new URL(ctx.webServer.getOrigin())
+      if(['http:','https:'].includes(origin.protocol)) return {ok:true,value:{url:origin.origin+root+'#'+share.token}}
+    }catch{}
+    return failure('origin')
   }
 
-  async function begin(id,peer,requestSignal){
-    if(starting.has(id)) return failure('busy')
-    const controller=new AbortController()
-    starting.set(id,controller)
-    const signal=AbortSignal.any([controller.signal,peer.signal,requestSignal,AbortSignal.timeout(15000)])
+  async function snapshot(share,signal){
+    const {id,token}=share
     let lease
     try{
       // Only resolve the selected session in the current Host. Never activate an agent.
@@ -98,23 +133,43 @@ export function apply(ctx){
       const live=ctx.sessions.get(id)
       if(live && (live.id!==id || live.header?.id!==id)) return failure('session')
       const session=live ?? lease?.data
-      if(!session) return failure('session')
+      if(!session || !Number.isFinite(session.header.createdAt) ||
+        (share.createdAt!==undefined && session.header.createdAt!==share.createdAt)) return failure('session')
+      share.createdAt=session.header.createdAt
       const snapshot=ctx.sessionProjections.getProjections(session,['timeline'])
       if('error' in snapshot || !snapshot.values.timeline) return failure('projection')
-      // Electron's renderer uses dsh-app://app, which cannot be shared with a browser.
-      const origin=new URL(ctx.webServer.getOrigin())
-      if(!['http:','https:'].includes(origin.protocol)) return failure('origin')
-      const token=randomBytes(32).toString('base64url')
-      const share={token,url:origin.origin+root+'#'+token,clients:new Set()}
       publish(id,share,display(snapshot.values.timeline,token))
       signal.throwIfAborted()
-      sessions.set(id,share)
-      tokens.set(token,share)
-      return result(share)
+      return {ok:true}
     } catch {
       return failure(signal.aborted?'cancelled':'session')
     } finally {
       lease?.[Symbol.dispose]()
+    }
+  }
+  async function begin(id,peer,requestSignal){
+    if(starting.has(id)) return failure('busy')
+    const controller=new AbortController()
+    starting.set(id,controller)
+    const signal=AbortSignal.any([controller.signal,peer.signal,requestSignal,AbortSignal.timeout(15000)])
+    try{
+      const token=randomBytes(32).toString('base64url')
+      const share={id,token,clients:new Set()}
+      const link=result(share)
+      if(!link.ok) return link
+      const status=await snapshot(share,signal)
+      if(!status.ok) return status
+      signal.throwIfAborted()
+      controller.saving=ctx.credentials.modifyRecord(grantKey,async old=>{
+        signal.throwIfAborted()
+        const links=records(old)
+        if(links.some(row=>row.id===id)) throw Error('conflicting share')
+        return {kind:'grant',payload:{links:[...links,{id,token,createdAt:share.createdAt}]}}
+      }).then(()=>{if(!closed) remember(share)})
+      await controller.saving
+      return signal.aborted?failure('cancelled'):link
+    }catch{return failure(signal.aborted?'cancelled':'storage')}
+    finally{
       if(starting.get(id)===controller) starting.delete(id)
     }
   }
@@ -128,30 +183,57 @@ export function apply(ctx){
     if(!['start','status','stop'].includes(method) || typeof id!=='string' ||
        !id.trim() || id.length>256 || Object.keys(payload).length!==1 ||
        !Object.hasOwn(payload,'sessionId')) return failure('invalid')
-    if(method==='stop') stop(id)
-    if(method==='start' && !sessions.has(id)) return begin(id,peer,signal)
-    return result(sessions.get(id))
+    try{
+      await restore()
+      if(closed || signal.aborted || peer.signal.aborted) return failure('cancelled')
+      if(method==='stop') await stop(id)
+      if(method==='start' && !sessions.has(id)) return begin(id,peer,signal)
+      return result(sessions.get(id))
+    }catch{return failure('storage')}
   })
   for(const [path,body,type] of [['',html,'text/html'],['/app.js',js,'text/javascript'],['/style.css',css,'text/css']]){
     route(root+path,'anonymous',(req,res)=>req.method==='GET'?send(res,200,body,type):send(res,405))
   }
-  route(root+'/live','anonymous',(req,res)=>{
+  route(root+'/live','anonymous',async(req,res)=>{
     if(req.method!=='GET') return send(res,405)
-    const share=tokens.get(req.headers['x-timeline-link'])
+    const token=req.headers['x-timeline-link']
+    if(!validToken(token)) return send(res,404)
+    try{await restore()}catch{return send(res,503)}
+    const share=tokens.get(token)
     if(!share) return send(res,404)
+    // Load only the matching session on demand, including before its owner reconnects.
+    if(!share.frame){
+      if(!share.loading){
+        const controller=new AbortController()
+        const task={controller}
+        share.loading=task
+        task.promise=snapshot(share,AbortSignal.any([controller.signal,AbortSignal.timeout(15000)]))
+          .finally(()=>{if(share.loading===task) share.loading=null})
+      }
+      const status=await share.loading.promise
+      if(closed || res.destroyed) return res.end()
+      if(tokens.get(token)!==share) return send(res,404)
+      if(!status.ok || !share.frame) return send(res,503)
+    }
     subscribe(share,res)
   })
   ctx.sessionProjections.onChanged((session,key,value)=>{
     if(key!=='timeline') return
     const share=sessions.get(session.id)
     if(!share || ctx.sessions.get(session.id)!==session) return
+    if(share.createdAt!==session.header.createdAt) return disconnect(share)
     try{ publish(session.id,share,display(value,share.token)) }
-    catch{ stop(session.id) }
+    catch{ disconnect(share) }
   })
   ctx.on('agent/status',({agent})=>{
     const share=sessions.get(agent.id)
-    if(share && ctx.sessions.get(agent.id)===agent.session) publish(agent.id,share,share.view)
+    if(share?.view && ctx.sessions.get(agent.id)===agent.session && agent.session.header.createdAt===share.createdAt) publish(agent.id,share,share.view)
   },{global:true})
-  ctx.on('session/disposed',session=>stop(session.id),{global:true})
-  ctx.effect(()=>()=>{closed=true;for(const id of [...sessions.keys(),...starting.keys()]) stop(id)},'timeline-share: revoke')
+  ctx.on('session/disposed',session=>disconnect(sessions.get(session.id)),{global:true})
+  ctx.effect(()=>()=>{
+    closed=true
+    for(const controller of starting.values()) controller.abort()
+    for(const share of sessions.values()) disconnect(share)
+    sessions.clear();tokens.clear()
+  },'timeline-share: disconnect')
 }

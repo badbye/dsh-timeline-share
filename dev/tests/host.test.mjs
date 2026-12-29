@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {fixture,sample} from './fixture.mjs'
+import {fixture,sample,memoryVault} from './fixture.mjs'
 import {setTimeout as sleep} from 'node:timers/promises'
 const run=(name,fn)=>test(name,{timeout:8000},async t=>fn(await fixture(t)))
 run('anonymous access is confined to four GET routes; management only through owner RPC',async f=>{
@@ -67,7 +67,7 @@ run('isolated snapshots, updates, concurrent streams, stop, rotation and cleanup
   assert.match((await b.read()).value,/Private B/)
   f.dispose()
   assert.equal(f.routes.size,0)
-  assert.match((await b.read()).value,/"end":true/)
+  assert.equal((await b.read()).done,true)
   await sleep(50)
   assert.equal(f.live.size,0)
 })
@@ -78,7 +78,7 @@ run('cold read uses only timeline, releases lease and cannot resurrect a cancell
     assert.equal(projectionMode,'none')
     ready()
     await hold
-    return {header:{id},data:{header:{id},timeline:sample()},[Symbol.dispose](){disposed++}}
+    return {header:{id},data:{header:{id,createdAt:123},timeline:sample()},[Symbol.dispose](){disposed++}}
   }
   const pending=f.manage('start','cold')
   await started
@@ -89,7 +89,51 @@ run('cold read uses only timeline, releases lease and cannot resurrect a cancell
   const key=await f.start('cold')
   assert.equal(disposed,2)
   f.events.get('session/disposed')({id:'cold'})
-  assert.equal((await f.open(key)).status,404)
+  const restored=await f.open(key)
+  assert.equal(restored.status,200)
+  await restored.body.cancel()
+  assert.equal(disposed,3)
+})
+
+test('restart restores anonymous access before owner reconnects, rotates only after stop',async t=>{
+  const vault=memoryVault(),f=await fixture(t,vault)
+  const [key,other]=await Promise.all([f.start(),f.start(f.b.id)])
+  f.dispose()
+  const g=await fixture(t,vault)
+  const cold=g.a
+  g.ctx.sessions.get=id=>id===g.b.id?g.b:undefined
+  let observed=0
+  g.ctx.sessionQuery.observeSession=async()=>{observed++;return {header:cold.header,data:cold,[Symbol.dispose](){}}}
+  const res=await g.open(key)
+  assert.equal(res.status,200);await res.body.cancel()
+  assert.equal(observed,1)
+  assert.equal((await g.manage('status')).value.url,g.url+'/timeline-view#'+key)
+  g.ctx.webServer.getOrigin=()=> 'https://new.example:9443'
+  assert.equal((await g.manage('start')).value.url,'https://new.example:9443/timeline-view#'+key)
+  assert.equal((await g.manage('stop')).ok,true)
+  g.dispose()
+  const h=await fixture(t,vault)
+  assert.equal((await h.open(key)).status,404)
+  assert.notEqual(await h.start(),key)
+  assert.equal(await h.start(h.b.id),other)
+  const isolated=await fixture(t,vault,'different')
+  assert.equal((await isolated.open(other)).status,404)
+})
+
+test('failed writes do not announce start or revocation; replaced session cannot serve a stale grant',async t=>{
+  const vault=memoryVault(),f=await fixture(t,vault),write=vault.modifyRecord
+  vault.modifyRecord=async()=>{throw Error('unavailable')}
+  assert.equal((await f.manage('start')).error.code,'timeline-share/storage')
+  assert.equal((await f.manage('status')).value.url,null)
+  vault.modifyRecord=write
+  const key=await f.start()
+  vault.modifyRecord=async()=>{throw Error('unavailable')}
+  assert.equal((await f.manage('stop')).error.code,'timeline-share/storage')
+  assert.equal(await f.start(),key)
+  f.dispose()
+  const g=await fixture(t,vault)
+  g.a.header.createdAt++
+  assert.equal((await g.open(key)).status,503)
 })
 
 run('reject mismatched session and lease identities, stopped projection and cancelled peer',async f=>{

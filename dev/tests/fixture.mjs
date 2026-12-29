@@ -19,14 +19,15 @@ export function sample(title='First tree'){
     error:'hidden',sessionId:'hidden',messages:['hidden']}
 }
 
-export async function fixture(t){
+export async function fixture(t,credentials=memoryVault(),profile='test'){
   const routes=new Map(),events=new Map(),effects=[],live=new Set()
   const a={id:'session-A',timeline:sample()},b={id:'session-B',timeline:sample('Private B')}
-  for(const s of [a,b]) s.header={id:s.id}
+  for(const s of [a,b]) s.header={id:s.id,createdAt:123456}
   let invoke
   const peer={principal:{kind:'owner'},signal:new AbortController().signal}
   let changed
   const ctx={
+    credentials,get:key=>key==='pluginPackages'?{resolution:{profileDir:profile}}:undefined,
     connection:{rpc:{handle(channel,handler){
       assert.equal(channel,'/local-timeline-share')
       invoke=handler
@@ -74,4 +75,21 @@ export async function fixture(t){
   const open=(key,method='GET')=>fetch(url+'/timeline-view/live',{method,headers:{'x-timeline-link':key}})
   const change=(session,key='timeline')=>changed(session,key,session.timeline)
   return {a,b,url,ctx,routes,events,dispose,manage,start,open,change,live,peer,rpc}
+}
+
+export function memoryVault(){
+  const data=new Map()
+  let writes=Promise.resolve()
+  return {
+    async readRecord(key){return structuredClone(data.get(key))},
+    modifyRecord(key,update){
+      const result=writes.then(async()=>{
+        const row=await update(structuredClone(data.get(key)))
+        if(row) data.set(key,structuredClone(row))
+        return data.get(key)
+      })
+      writes=result.catch(()=>{})
+      return result
+    }
+  }
 }

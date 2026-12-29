@@ -6,11 +6,11 @@ Share one session’s live Timeline using a revocable read-only link. A visitor 
 
 ## Install from GitHub
 
-Use the DSH plugin manager on the intended profile. Install the public Git URL pinned to the **full commit SHA** of a reviewed release. For example, the following prints the installation spec for the v1.0.2 lightweight tag.
+Use the DSH plugin manager on the intended profile. Install the public Git URL pinned to the **full commit SHA** of a reviewed release. The following prints the installation spec for the v1.1.0 lightweight tag.
 
 ```sh
 repo=https://github.com/badbye/dsh-timeline-share.git
-git ls-remote --exit-code "$repo" refs/tags/v1.0.2 |
+git ls-remote --exit-code "$repo" refs/tags/v1.1.0 |
   awk -v repo="$repo" 'length($1)==40 {print "git+" repo "#" $1}'
 ```
 
@@ -24,7 +24,7 @@ The compact button uses an icon. If the panel is too narrow, the title is owned 
 
 **Treat a link as a secret.** Sharing is off by default. Anyone with the complete link can access this session's current and future projected tasks, notes, history, reports and discussions without signing in. Free text may contain private information despite filtering. A link can be forwarded or retained in browser history or the clipboard. Revocation cannot recover previously saved content.
 
-Links live in Host memory. Session release, plugin unload or Host restart can end a share. The recipient must be able to reach the same DSH origin. Loopback addresses only work locally. DSH may reject cross-site navigation, in which case paste the full link in the address bar. Use a trusted network and HTTPS for sensitive content. This package does not expose a new port or configure network access.
+From 1.1.0, the DSH credential store keeps the token, session ID and creation time for each active share. The plugin reloads the Timeline from the original session on demand. Restarting or releasing a session keeps its token. If the address changes, copy the link again to use the new address with the same token. Stop sharing before uninstalling to prevent access from resuming after reinstallation. Starting again after a stop creates a different token. Legacy in-memory links must be created again once. Loopback addresses only work locally. Use a trusted network and HTTPS for sensitive content.
 
 ## Updates
 
@@ -32,7 +32,9 @@ Updates are manual. For a Git installation pinned to a commit, the DSH 0.4.0-rc.
 
 ## 中文说明
 
-在目标 DSH 的插件管理器中安装上面命令输出的 Git 地址。请保留完整提交哈希，以便日后从同一仓库手动更新。首次安装后，确认插件已启用且运行正常。更新要求更高版本号和新的完整提交哈希，不会自动跟随主分支。更新或卸载可能导致全部旧链接失效。
+在目标 DSH 的插件管理器中安装上面命令输出的 Git 地址。请保留完整提交哈希，以便日后从同一仓库手动更新。首次安装后，确认插件已启用且运行正常。
+
+从 1.1.0 起，DSH 凭据库保存分享令牌、会话标识和创建时间。首次访问按需读取原会话的时间线。重启或释放会话不会撤销令牌。地址未变时原链接可继续使用，域名或端口改变后重新复制即可。停止分享后再开启会生成新令牌。卸载前请先停止分享，避免重装后恢复访问。早期版本的内存链接升级后需重新开启一次。
 
 在指定会话的时间线右上角点击「分享」，阅读提示后开启并复制链接。剪贴板不可用时可手动复制。面板过窄或布局不兼容时，可右键点击时间线标签，选择「管理时间线分享」。访客只能浏览，不能管理分享或编辑内容。持有链接的人无需登录即可查看当前及后续任务、历史、报告和讨论。链接可以转发，请先检查敏感信息。点击「分享中」可以停止分享。
 
@@ -46,6 +48,7 @@ npm ci --ignore-scripts
 export DSH_TIMELINE_DIR="/path/to/node_modules/@deepseek-ai/dsh-timeline"
 # For an ASAR path, also set DSH_ELECTRON to the matching Electron executable.
 npm run build
+ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" tests/restart.cjs # Desktop with DSH_INSTALL_DIR set
 npm test
 git diff -- ../viewer.js ../viewer.css ../NOTICE.txt
 ```

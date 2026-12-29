@@ -81,7 +81,8 @@ window.__ModuleLoader__={load(def){
   window.closeTab=()=>ctrl.abort()
   window.items=(kind='timeline',id=current)=>menu?.resolve({sessionId:id,tab:{...tab(),kind}})??[]
   window.unload=()=>{loaded=false;render();cleanup.reverse().forEach(fn=>fn());return [watchers.size,subs.size,slots.size,!!menu]}
-  Object.defineProperty(navigator,'clipboard',{value:{writeText(value){if(window.rejectCopy)throw Error();window.copied=value}}})
+  const mode=new URLSearchParams(location.search).get('clipboard')
+  if(mode!=='native') Object.defineProperty(navigator,'clipboard',{value:mode==='missing'?undefined:{writeText(value){if(window.rejectCopy)throw Error();window.copied=value}}})
   render()
 }}
 await import('../../client.js')

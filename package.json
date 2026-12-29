@@ -1,6 +1,6 @@
 {
   "name": "@local/timeline-share",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Share one live Timeline with a revocable read-only link.",
   "private": true,
   "type": "module",

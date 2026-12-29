@@ -88,8 +88,20 @@ test('browser: native Panel, task menu, keyboard tabs, responsive share, copy, i
     await p.getByText('已复制').waitFor()
     const key=new URL((await f.manage('status')).value.url).hash.slice(1)
     assert.ok(key && await p.evaluate(url=>window.copied===url,f.url+'/timeline-view#'+key))
-    await p.evaluate(()=>window.rejectCopy=true)
+    await p.evaluate(()=>{
+      window.rejectCopy=true
+      document.execCommand=cmd=>{
+        const field=document.activeElement
+        window.fallbackCopy=cmd==='copy' && field.readOnly && field.value===window.copied && field.selectionStart===0 && field.selectionEnd===field.value.length
+        return window.fallbackCopy
+      }
+    })
+    await button('关闭').focus()
     await button('复制链接').click()
+    assert.equal(await p.evaluate(()=>window.fallbackCopy),true)
+    await p.evaluate(()=>document.execCommand=()=>false)
+    await button('复制链接').click()
+    await p.getByText(/复制失败/).waitFor()
     const field=p.getByLabel('手动复制链接')
     assert.ok(await field.evaluate(el=>el.readOnly && el.value===window.copied && el.selectionEnd===el.value.length))
     f.peer.principal.kind='viewer'

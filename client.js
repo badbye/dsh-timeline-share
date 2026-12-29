@@ -6,13 +6,15 @@ window.__ModuleLoader__.load({
       zh:{
         short:'分享',on:'分享中',close:'关闭',select:'手动复制链接',manage:'管理时间线分享',
         share:'分享时间线',live:'时间线分享中',start:'开启分享',cancel:'取消',stop:'停止分享',copy:'复制链接',
-        warn:'链接可转发。任何持有链接的人都能免登录查看本会话现在和后续的任务、变更历史、报告及讨论。请先检查敏感内容。停止分享无法收回已读内容。',
+        warn:'链接可转发。地址不变时，重启后原链接仍可用。地址变化请重新复制。任何持有链接的人都能免登录查看本会话现在和后续的任务、变更历史、报告及讨论。请先检查敏感内容。停止分享无法收回已读内容。',
+        storage:'无法读写分享凭据，操作未确认。请检查凭据库并刷新状态。',
         copied:'已复制',manual:'复制失败，请手动复制',ended:'已停止，原链接已失效',fail:'分享服务连接失败，请刷新状态。',forbidden:'仅已认证的所有者可管理分享。',session:'此会话暂不可用，请重新打开会话。',projection:'无法读取本会话的时间线。',busy:'正在开启分享，请稍后刷新。',cancelled:'操作已取消，请刷新状态。',origin:'未取得有效的分享地址。',retry:'刷新状态',wait:'正在处理…'
       },
       en:{
         short:'Share',on:'Sharing',close:'Close',select:'Copy link manually',manage:'Manage timeline sharing',
         share:'Share timeline',live:'Timeline sharing is on',start:'Start sharing',cancel:'Cancel',stop:'Stop sharing',copy:'Copy link',
-        warn:'The link can be forwarded. Anyone with it can see this session’s current and future tasks, history, reports and discussions without signing in. Check for sensitive information first. Stopping cannot recall content already seen.',
+        warn:'Links can be forwarded and survive restarts at the same address. Copy again if the address changes. Anyone with the link can see this session’s current and future tasks, history, reports and discussions without signing in. Check for sensitive information first. Stopping cannot recall content already seen.',
+        storage:'Could not confirm the change. Check credential storage and refresh the status.',
         copied:'Copied',manual:'Copy failed. Copy the link manually.',ended:'Sharing stopped. The old link has expired.',fail:'Could not reach the sharing service. Refresh the status.',forbidden:'Only an authenticated owner can manage sharing.',session:'Session unavailable. Reopen the conversation.',projection:'Timeline unavailable for this session.',busy:'Sharing is starting. Refresh shortly.',cancelled:'Request cancelled. Refresh the status.',origin:'No valid sharing address.',retry:'Refresh status',wait:'Working…'
       }
     }
@@ -122,12 +124,30 @@ window.__ModuleLoader__.load({
         dialog.showModal()
         return ()=>dialog.close()
       },[])
-      useLayoutEffect(()=>{
-        if(feedback==='manual'){input.current?.focus();input.current?.select()}
-      },[feedback])
       async function copy(){
-        try{await navigator.clipboard.writeText(url);setFeedback('copied')}
-        catch{setFeedback('manual')}
+        const field=input.current
+        if(!field || field.value!==url) return
+        const doc=field.ownerDocument
+        function select(){
+          field.focus({preventScroll:true})
+          field.select()
+          field.setSelectionRange(0,url.length)
+        }
+        setFeedback('')
+        select()
+        try{
+          const clipboard=doc.defaultView.navigator.clipboard
+          if(clipboard?.writeText){
+            await clipboard.writeText(url)
+            setFeedback('copied')
+            return
+          }
+        }catch{}
+        if(input.current!==field || field.value!==url) return
+        // LAN HTTP lacks Clipboard API. Keep the selection inside the modal.
+        select()
+        try{if(doc.execCommand('copy')){setFeedback('copied');return}}catch{}
+        setFeedback('manual')
       }
       const button=(key,handler,opts)=>h('button',{type:'button',onClick:handler,disabled:busy,...opts},t(key))
       const failure=msg && msg!=='ended'
@@ -135,7 +155,7 @@ window.__ModuleLoader__.load({
         h('strong',null,t(url?'live':'share')),
         !url && !failure && !busy && msg!=='ended' && h('p',null,t('warn')),
         h('p',{role:'status'},busy?t('wait'):msg?t(msg):url&&feedback?t(feedback):null),
-        url && feedback==='manual' && h('input',{ref:input,readOnly:true,value:url,'aria-label':t('select'),onFocus:e=>e.target.select()}),
+        url && h('input',{ref:input,readOnly:true,value:url,'aria-label':t('select'),onFocus:e=>e.target.select(),onClick:e=>e.currentTarget.select()}),
         h('footer',null,
           button(!url&&!msg?'cancel':'close',close,{disabled:false}),
           busy ? null : failure ? button('retry',()=>command('status')) :
@@ -162,7 +182,7 @@ window.__ModuleLoader__.load({
           if(active.current!==abort) return
           if(!result.ok){
             const reason=result.error.code.split('/').at(-1)
-            unavailable(['forbidden','session','projection','busy','cancelled','origin'].includes(reason)?reason:'fail')
+            unavailable(['forbidden','session','projection','busy','cancelled','origin','storage'].includes(reason)?reason:'fail')
             return
           }
           const link=result.value.url
@@ -187,7 +207,8 @@ window.__ModuleLoader__.load({
         return ()=>{unsubscribe();active.current?.abort();active.current=null}
       },[id,connection])
       function close(){setOpen(false);if(!anchor) dismiss()}
-      const label=t(url?'live':'share')
+      const unknown=msg && msg!=='ended'
+      const label=t(unknown?'manage':url?'live':'share')
       return h(Fragment,null,anchor && createPortal(h('button',{
           type:'button',className:'local-tls-trigger','data-live':!!url,
           title:label,'aria-label':label,'aria-haspopup':'dialog','aria-expanded':open,
@@ -196,9 +217,9 @@ window.__ModuleLoader__.load({
         h('svg',{width:15,height:15,viewBox:'0 0 20 20',stroke:'currentColor',fill:'none',strokeWidth:1.65,'aria-hidden':true},
           h('path',{d:'M7.1 8.6l5.7-3.2m-5.7 6l5.7 3.2'}),
           ...[[5,10],[15,4],[15,16]].map(([cx,cy])=>h('circle',{key:cy,cx,cy,r:2.5}))),
-        !compact && t(url?'on':'short'),
+        !compact && t(unknown?'retry':url?'on':'short'),
         compact && url && h('span',{'aria-hidden':true},'●')),anchor),
-        open && h(Dialog,{key:url?'active':'inactive',t,url,msg,busy,command,close}))
+        open && h(Dialog,{key:url??'inactive',t,url,msg,busy,command,close}))
     }
     return {
       inject:['slots','locale','connection','sidebarRight','contextMenus'],
